@@ -3,6 +3,9 @@
     <label>Название</label>
     <input type="text" name="name" value="{{area.name}}">
   </div>
+  {{#if placement}}
+    {{> "modules/animated-water/templates/height-picker.hbs" placement title="Высота воды"}}
+  {{/if}}
   <div class="form-group">
     <label>Область включена</label>
     <input type="checkbox" name="enabled" {{checked area.enabled}}>

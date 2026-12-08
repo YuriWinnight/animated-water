@@ -44,6 +44,8 @@ async function setSelectedTokensSubmersion(submerged) {
   syncSubmersionToolState();
 }
 
+Hooks.once("setup", () => loadTemplates([`modules/${MODULE_ID}/templates/height-picker.hbs`]));
+
 Hooks.once("init", () => {
   registerSettings();
   CONFIG.Canvas.layers.pf1eAnimatedWater = {
@@ -72,7 +74,7 @@ Hooks.once("init", () => {
       }
     }
   };
-  console.log(`${MODULE_ID} | Инициализация версии 1.3.6`);
+  console.log(`${MODULE_ID} | Инициализация версии 1.3.8`);
 });
 
 Hooks.on("renderSceneControls", (controls, html) => {
@@ -121,6 +123,14 @@ Hooks.on("getSceneControlButtons", (controls) => {
       icon: "fas fa-draw-polygon",
       button: true,
       onClick: () => window.PF1EAnimatedWater.interaction.startDraw()
+    },
+    {
+      name: "water-snap",
+      title: "CONTROLS.WallSnap",
+      icon: "fas fa-plus",
+      toggle: true,
+      active: canvas.walls?._forceSnap ?? false,
+      onClick: active => { canvas.walls._forceSnap = active; }
     }
   );
   tools.push({
@@ -159,8 +169,9 @@ Hooks.on("updateScene", (scene, changes) => {
   if (scene.id !== canvas?.scene?.id) return;
   const waterFlagsChanged = foundry.utils.hasProperty(changes, `flags.${MODULE_ID}`)
     || foundry.utils.hasProperty(changes, `flags.${LEGACY_MODULE_ID}`);
-  if (!waterFlagsChanged) return;
+  if (!waterFlagsChanged && !changes.flags?.levels && !Object.hasOwn(changes.flags ?? {}, "-=levels")) return;
   const interaction = window.PF1EAnimatedWater?.interaction;
+  interaction?.syncFloor();
   if (interaction?.mode === "edit" && interaction.editArea
     && !WaterStore.getAreas(scene).some((area) => area.id === interaction.editArea.id)) {
     interaction.cancel({ returnToTokens: true });
@@ -175,7 +186,12 @@ Hooks.on("updateToken", (document, changes) => {
     || Object.hasOwn(changes, `flags.${MODULE_ID}.submerged`)
     || foundry.utils.hasProperty(changes, `flags.${LEGACY_MODULE_ID}`)
     || Object.hasOwn(changes, `flags.${LEGACY_MODULE_ID}.submerged`);
-  if (flagChanged) {
+  const movedSwimmer = tokenIsSubmerged(document) && ["x", "y"].some(key => Object.hasOwn(changes, key));
+  if (flagChanged || movedSwimmer || (game.modules?.get("levels")?.active && "elevation" in changes)) {
+    if ("elevation" in changes) {
+      window.PF1EAnimatedWater?.interaction?.syncFloor();
+      WaterManager.instance?.render(false);
+    }
     window.PF1EAnimatedWater?.renderer?.requestRefresh();
     syncSubmersionToolState();
   }
@@ -196,6 +212,16 @@ Hooks.on("deleteToken", (document) => {
 Hooks.on("deleteScene", (scene) => {
   if (scene.id === canvas?.scene?.id) window.PF1EAnimatedWater?.renderer?.destroy();
 });
+
+for (const hook of ["levelsUiChangeLevel", "levelsPerspectiveChanged", "closeLevelsUI", "renderLevelsUI"]) {
+  Hooks.on(hook, () => {
+    if (!canvas?.ready || !game.modules?.get("levels")?.active) return;
+    const water = window.PF1EAnimatedWater;
+    water?.renderer?.requestRefresh();
+    WaterManager.instance?.render(false);
+    water?.interaction?.syncFloor();
+  });
+}
 
 // drawTile runs after a new or replacement mesh is ready. Document changes also
 // cover movement, visibility, elevation and deletion; refresh requests coalesce.

@@ -1,6 +1,8 @@
 import { MODULE_ID, SOURCE_TYPES } from "../constants.js";
 import { WaterDetector } from "./detector.js";
 import { WaterStore } from "./store.js";
+import { newPlacement, normalizeHeight, waterLevels } from "./levels.js";
+import { ContourPointer } from "./contour-pointer.js";
 
 export class WaterInteractionController {
   constructor() {
@@ -19,33 +21,130 @@ export class WaterInteractionController {
     this.dragStartPoint = null;
     this.dragMoved = false;
     this._onKeyDown = this._onKeyDown.bind(this);
+    this._onControlClick = this._onControlClick.bind(this);
   }
 
   startDraw() {
-    this._start("draw");
+    return this._start("draw");
   }
 
   startDetect() {
-    this._start("detect");
+    return this._start("detect");
   }
 
   startEdit(area) {
-    this._start("edit");
-    this.editArea = foundry.utils.deepClone(area);
-    this._drawPreview();
+    return this._start("edit", area);
   }
 
-  _start(mode) {
+  async _start(mode, area = null) {
+    if (this.locked || (this.mode === mode && (mode !== "edit" || area.id === this.editArea?.id))) return;
+    if (this.dirty && !await this.requestLeave()) return;
     this.cancel();
     if (!canvas?.ready || !game.user?.isGM) return;
+    const levels = waterLevels();
+    this.placement = area ? normalizeHeight(area) : newPlacement(levels);
+    this.drawingFloor = levels?.current;
     if (canvas.activeLayer !== canvas.pf1eAnimatedWater) {
       canvas.pf1eAnimatedWater?.activate({ tool: mode, interaction: true });
+    } else if (ui.controls?.control?.name === MODULE_ID) {
+      ui.controls.initialize({ control: MODULE_ID, tool: mode });
     }
     this.mode = mode;
+    this.editArea = area ? foundry.utils.deepClone(area) : null;
+    this.originalGeometry = area ? JSON.stringify(area.geometry) : null;
     this.view = canvas.app.view;
     this.view.classList.add("pf1e-aw-crosshair");
     window.addEventListener("keydown", this._onKeyDown, true);
-    if (mode !== "submerge") this._ensurePreview();
+    window.addEventListener("click", this._onControlClick, true);
+    this.pointer = new ContourPointer(this);
+    this._ensurePreview();
+    this.syncFloor();
+    this._drawPreview();
+    this._renderManager();
+  }
+
+  syncFloor({ placementChanged = false } = {}) {
+    if (!this.preview) return;
+    const levels = waterLevels();
+    if (this.mode === "edit") {
+      const stored = WaterStore.getAreas().find(area => area.id === this.editArea.id);
+      if (stored) this.placement = normalizeHeight(stored);
+    } else if (!this.busy && (placementChanged || (!this.points.length && !this.pointer?.press))) {
+      this.placement = newPlacement(levels);
+      this.drawingFloor = levels?.current;
+    }
+    // A GM can trace a visible map while placing the result on another floor.
+    this.preview.visible = !levels || levels.visible(this.placement)
+      || (this.mode !== "edit" && this.drawingFloor === levels.current);
+    if (!this.preview.visible) this.pointer?.interrupt();
+  }
+
+  get locked() {
+    return Boolean(this.busy || this.asking || this.saving);
+  }
+
+  get dirty() {
+    if (this.mode === "draw") return this.points.length > 0;
+    return this.mode === "edit" && !!this.editArea
+      && this.originalGeometry !== JSON.stringify(this.editArea.geometry);
+  }
+
+  async _onControlClick(event) {
+    const target = event.target.closest?.("#controls .scene-control, #controls .control-tool");
+    if (!target || target.dataset.control === MODULE_ID || ["manager", "water-snap"].includes(target.dataset.tool)) return;
+    if (!this.dirty && !this.asking && !this.saving) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
+    if (this.locked || target.dataset.tool === this.mode) return;
+    if (await this.requestLeave({ returnToTokens: target.dataset.tool === "toggle-submersion" })) {
+      const key = target.dataset.control ? "control" : "tool";
+      const buttons = document.querySelectorAll(key === "tool" ? "#tools-panel-animated-water [data-tool]" : "#controls .scene-control");
+      Array.from(buttons).find(el => el.dataset[key] === target.dataset[key])?.click();
+    }
+  }
+
+  async requestLeave({ returnToTokens = false } = {}) {
+    if (this.asking || this.saving) return false;
+    this.pointer?.interrupt();
+    if (this.dirty) {
+      const version = this.operationVersion;
+      this.asking = true;
+      let choice;
+      try {
+        choice = await Dialog.wait({
+          title: "Несохранённый контур",
+          content: "<p>Сохранить изменения водной области перед выходом?</p>",
+          buttons: {
+            save: { label: "Сохранить" },
+            discard: { label: "Не сохранять" },
+            stay: { label: "Продолжить работу" }
+          },
+          default: "stay",
+          close: () => "stay"
+        }, { width: 490 });
+      } finally {
+        this.asking = false;
+      }
+      if (version !== this.operationVersion) return false;
+      if (choice === "save") return this.saveContour({ returnToTokens });
+      if (choice !== "discard") return false;
+    }
+    this.cancel({ returnToTokens });
+    this._renderManager();
+    return true;
+  }
+
+  async onDeactivate() {
+    if (!this.mode || this.asking || this.saving) return;
+    if (!canvas.ready || !this.dirty) {
+      this.cancel();
+      this._renderManager();
+      return;
+    }
+    // Keyboard shortcuts and other modules can activate a layer without a click.
+    if (!await this.requestLeave() && canvas.ready && this.mode) {
+      canvas.pf1eAnimatedWater.activate({ tool: this.mode, interaction: true });
+    }
   }
 
   cancel({ returnToTokens = false } = {}) {
@@ -53,6 +152,9 @@ export class WaterInteractionController {
     this.operationVersion += 1;
     this.view?.classList.remove("pf1e-aw-crosshair", "pf1e-aw-busy");
     window.removeEventListener("keydown", this._onKeyDown, true);
+    window.removeEventListener("click", this._onControlClick, true);
+    this.pointer?.destroy();
+    this.pointer = null;
     this.preview?.parent?.removeChild(this.preview);
     this.preview?.destroy();
     this.preview = null;
@@ -82,12 +184,6 @@ export class WaterInteractionController {
 
   async handleCanvasClick(point) {
     if (this.busy) return;
-    if (this.mode === "draw") {
-      this._recordHistory();
-      this.points.push([point.x, point.y]);
-      this._drawPreview();
-      return;
-    }
     if (this.mode === "detect") {
       await this._detect(point);
       return;
@@ -128,17 +224,6 @@ export class WaterInteractionController {
       this._previewEditedGeometry();
       this._renderManager();
     }
-  }
-
-  async handleCanvasDoubleClick(point) {
-    if (this.mode !== "draw") return;
-    const scale = canvas.stage.scale.x || 1;
-    const last = this.points.at(-1);
-    const previous = this.points.at(-2);
-    if (last && previous && Math.hypot(last[0] - previous[0], last[1] - previous[1]) <= (12 / scale)) {
-      this.points.pop();
-    }
-    await this._finishDraw();
   }
 
   handleHover(point) {
@@ -197,13 +282,14 @@ export class WaterInteractionController {
   }
 
   async _onKeyDown(event) {
-    if (!this.mode) return;
+    if (!this.mode || this.asking || this.saving || event.target?.closest?.("input, textarea, select, [contenteditable=true]")) return;
     if (event.key === "Escape") {
       event.preventDefault();
-      this.cancel({ returnToTokens: true });
-      this._renderManager();
+      event.stopImmediatePropagation?.();
+      await this.requestLeave({ returnToTokens: true });
       return;
     }
+    if (this.preview?.visible === false) return;
     const undoKey = event.code === "KeyZ" || ["z", "я"].includes(event.key.toLowerCase());
     if ((event.ctrlKey || event.metaKey) && !event.shiftKey && undoKey
       && (this.mode === "draw" || this.mode === "edit")) {
@@ -219,6 +305,8 @@ export class WaterInteractionController {
     }
     if (this.mode === "edit" && event.key === "Delete") {
       event.preventDefault();
+      event.stopImmediatePropagation?.();
+      if (this.pointer) this.pointer.press = null;
       await this._deleteHoveredVertex();
       return;
     }
@@ -233,9 +321,14 @@ export class WaterInteractionController {
   }
 
   undo() {
+    if (this.locked) return false;
+    if (this.pointer) this.pointer.press = null;
     const previous = this.history.pop();
     if (!previous) return false;
-    if (this.mode === "draw" && previous.points) this.points = previous.points;
+    if (this.mode === "draw" && previous.points) {
+      this.points = previous.points;
+      if (!this.points.length) this.pointer?.interrupt();
+    }
     else if (this.mode === "edit" && previous.geometry && this.editArea) {
       this.editArea.geometry = previous.geometry;
       this.draggedVertex = null;
@@ -252,19 +345,32 @@ export class WaterInteractionController {
     return true;
   }
 
-  async saveEdit() {
-    if (this.mode !== "edit" || !this.editArea) return false;
-    await WaterStore.updateArea(this.editArea.id, { geometry: this.editArea.geometry });
-    this.cancel({ returnToTokens: true });
-    this._renderManager();
-    return true;
-  }
-
-  cancelEdit() {
-    if (this.mode !== "edit") return false;
-    this.cancel({ returnToTokens: true });
-    this._renderManager();
-    return true;
+  async saveContour({ returnToTokens = true } = {}) {
+    if (this.locked) return false;
+    const version = this.operationVersion;
+    this.saving = true;
+    try {
+      if (this.mode === "draw" && this.points.length) {
+        await WaterStore.addArea({
+          name: `Ручная область ${WaterStore.getAreas().length + 1}`,
+          source: SOURCE_TYPES.POLYGON,
+          ...this.placement,
+          geometry: { polygons: [{ outer: this.points, holes: [] }] }
+        });
+      } else if (this.mode === "edit" && this.editArea) {
+        const saved = await WaterStore.updateArea(this.editArea.id, { geometry: this.editArea.geometry });
+        if (saved === null) throw new Error("Область больше не существует на этой сцене.");
+      } else return false;
+      if (version !== this.operationVersion) return false;
+      this.cancel({ returnToTokens });
+      this._renderManager();
+      return true;
+    } catch (error) {
+      ui.notifications.error(`Не удалось сохранить контур. ${error.message}`);
+      return false;
+    } finally {
+      this.saving = false;
+    }
   }
 
   _renderManager() {
@@ -273,16 +379,6 @@ export class WaterInteractionController {
       || application?.options?.id === "animated-water-manager"
     );
     manager?.render(false);
-  }
-
-  async _finishDraw() {
-    if (!this.points.length) return;
-    await WaterStore.addArea({
-      name: `Ручная область ${WaterStore.getAreas().length + 1}`,
-      source: SOURCE_TYPES.POLYGON,
-      geometry: { polygons: [{ outer: this.points, holes: [] }] }
-    });
-    this.cancel({ returnToTokens: true });
   }
 
   async _detect(point) {
@@ -298,6 +394,7 @@ export class WaterInteractionController {
       await WaterStore.addArea({
         name: `Определённая область ${WaterStore.getAreas().length + 1}`,
         source: SOURCE_TYPES.FLOOD_FILL,
+        ...this.placement,
         geometry: { polygons: result.polygons }
       });
       this.cancel({ returnToTokens: true });
@@ -405,7 +502,7 @@ export class WaterInteractionController {
     });
   }
 
-  _drawPreview(pointer = null) {
+  _drawPreview(pointer = null, start = null) {
     if (!this.preview) return;
     this.preview.clear();
     const drawRing = (points, closed = true) => {
@@ -418,7 +515,8 @@ export class WaterInteractionController {
       for (const [x, y] of points) this.preview.beginFill(0xffffff).drawCircle(x, y, radius).endFill();
     };
     if (this.mode === "draw") {
-      const previewPoints = pointer ? this.points.concat([[pointer.x, pointer.y]]) : this.points;
+      const fixed = !this.points.length && start ? [start] : this.points;
+      const previewPoints = pointer && fixed.length ? fixed.concat([[pointer.x, pointer.y]]) : fixed;
       drawRing(previewPoints, false);
     } else if (this.mode === "edit") {
       for (const polygon of this.editArea.geometry.polygons) {

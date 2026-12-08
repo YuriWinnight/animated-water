@@ -1,0 +1,12 @@
+<div class="pf1e-aw-height">
+  <label>{{title}}
+    <select name="placementChoice">
+      {{selectOptions choices nameAttr="value" labelAttr="label" selected=choice}}
+    </select>
+  </label>
+  <div class="pf1e-aw-limits" {{#unless manual}}hidden{{/unless}}>
+    <label>От <input type="number" step="any" name="placementBottom" value="{{bottom}}" required {{#unless manual}}disabled{{/unless}}></label>
+    <label>До <input type="number" step="any" name="placementTop" value="{{top}}" required {{#unless manual}}disabled{{/unless}}></label>
+  </div>
+  <div class="pf1e-aw-height-error" role="alert" hidden></div>
+</div>

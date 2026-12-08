@@ -1,6 +1,7 @@
 import { LEGACY_MODULE_ID, MODULE_ID, readDocumentFlag } from "../constants.js";
 import { pointInPolygon, polygonBounds, signedArea } from "../utils/geometry.js";
 import { WaterStore } from "./store.js";
+import { waterLevels } from "./levels.js";
 
 const VERTEX_SHADER = `
   attribute vec2 aVertexPosition;
@@ -199,10 +200,7 @@ export class WaterRenderer {
     this.surfaceFilterBindings = [];
     this.overlayBindings = [];
     this.areaPreviews = new Map();
-    this.submersionMaskTexture = null;
-    this.submersionMaskCanvas = null;
-    this.submersionMaskContext = null;
-    this.submersionMaskSignature = "";
+    this.swimmerMasks = new Map();
     this.dungeondraftRippleTexture = null;
     this.elapsed = 0;
     this._refreshAgain = false;
@@ -248,6 +246,7 @@ export class WaterRenderer {
     this.destroy({ defer: true, preservePreviews: true });
     if (!canvas?.ready || !canvas.scene) return;
     if (!game.user.isGM && !game.settings.get(MODULE_ID, "showToPlayers")) return;
+    const levels = waterLevels();
     const areas = WaterStore.getAreas().map((area, index) => {
       const preview = this.areaPreviews.get(area.id);
       if (!preview) return area;
@@ -257,7 +256,8 @@ export class WaterRenderer {
         overwrite: true
       });
       return WaterStore.normalizeArea(merged, index);
-    }).filter((area) => area?.enabled && area.geometry.polygons.some((polygon) =>
+    }).filter((area) => area?.enabled && (!levels || levels.visible(area))
+      && area.geometry.polygons.some((polygon) =>
       polygon.outer.length >= 3 && Math.abs(signedArea(polygon.outer)) >= 0.5
     ));
     if (!areas.length) return;
@@ -310,18 +310,27 @@ export class WaterRenderer {
 
     const submergedTokens = this._getSubmergedTokens();
     const surfaces = this._getSurfaceMeshes();
-    if (submergedTokens.length) this._createSubmersionMaskTexture(sourceTexture, submergedTokens);
+    const localSurfaces = levels ? surfaces.filter(mesh => levels.matches(mesh)) : surfaces;
+    const tokenAreas = new Map();
     for (const area of areas) {
+      const restricted = levels && !levels.unrestricted(area);
+      const meshes = (restricted ? localSurfaces : surfaces).filter(mesh => this._surfaceIntersectsArea(mesh, area));
+      if (!meshes.length) continue;
+      const swimmers = submergedTokens.filter(token => !restricted || levels.matchesToken(area, token));
+      for (const token of swimmers) {
+        if (!tokenAreas.has(token)) tokenAreas.set(token, []);
+        tokenAreas.get(token).push(area);
+      }
+      const tokenMask = swimmers.length ? this._swimmerMask(sourceTexture, swimmers) : null;
       const maskTexture = this._createMaskTexture(area, sourceTexture);
-      for (const mesh of surfaces) {
-        if (!this._surfaceIntersectsArea(mesh, area)) continue;
-        this._createAreaEffect(area, sourceTexture, maskTexture, false, mesh);
-        if (this.submersionMaskTexture && !mesh.object?.document?.overhead) {
-          this._createAreaEffect(area, sourceTexture, maskTexture, true, mesh);
+      for (const mesh of meshes) {
+        this._createAreaEffect(area, sourceTexture, maskTexture, mesh);
+        if (tokenMask && ((restricted && levels.configured) || !mesh.object?.document?.overhead)) {
+          this._createAreaEffect(area, sourceTexture, maskTexture, mesh, tokenMask);
         }
       }
     }
-    for (const token of submergedTokens) this._createTokenEffect(token, areas, sourceTexture);
+    for (const [token, matching] of tokenAreas) this._createTokenEffect(token, matching, sourceTexture);
     canvas.app.ticker.add(this._tick);
   }
 
@@ -357,13 +366,14 @@ export class WaterRenderer {
     sprite.visible = mesh.visible !== false && mesh.renderable !== false;
   }
 
-  _createAreaEffect(area, sourceTexture, maskTexture, submersion, mesh) {
+  _createAreaEffect(area, sourceTexture, maskTexture, mesh, tokenMask = null) {
+    const submersion = !!tokenMask;
     const opacity = Number(area.settings.opacity ?? 1);
 
     const filter = new PIXI.Filter(VERTEX_SHADER, FRAGMENT_SHADER, {
       uTime: 0,
       uMask: maskTexture,
-      uTokenMask: this.submersionMaskTexture ?? PIXI.Texture.WHITE,
+      uTokenMask: tokenMask ?? PIXI.Texture.WHITE,
       uDungeondraftRipple: this.dungeondraftRippleTexture ?? PIXI.Texture.WHITE,
       uUseTokenMask: submersion ? 1 : 0,
       uDirectToken: 0,
@@ -456,14 +466,14 @@ export class WaterRenderer {
       x: bounds.x + (bounds.width / 2),
       y: bounds.y + (bounds.height / 2)
     } : null);
-    if (!center) return areas[0] ?? null;
+    if (!center) return null;
     const matching = areas.find((area) => (area.geometry?.polygons ?? []).some((polygon) =>
       pointInPolygon([center.x, center.y], polygon.outer)
       && !(polygon.holes ?? []).some((hole) =>
         hole.length >= 3 && pointInPolygon([center.x, center.y], hole)
       )
     ));
-    return matching ?? areas[0] ?? null;
+    return matching ?? null;
   }
 
   _createMaskTexture(area, sourceTexture) {
@@ -518,35 +528,36 @@ export class WaterRenderer {
     });
   }
 
-  _createSubmersionMaskTexture(sourceTexture, tokens) {
+  _swimmerMask(sourceTexture, tokens) {
+    // Only areas with the same set of eligible swimmers can share an overlay.
+    const key = JSON.stringify(tokens.map(token => token.id));
+    if (this.swimmerMasks.has(key)) return this.swimmerMasks.get(key).texture;
     const sourceWidth = Math.max(1, Number(sourceTexture.orig?.width ?? sourceTexture.width ?? 1));
     const sourceHeight = Math.max(1, Number(sourceTexture.orig?.height ?? sourceTexture.height ?? 1));
     const resolution = Math.min(1, 2048 / Math.max(sourceWidth, sourceHeight));
-    this.submersionMaskCanvas = document.createElement("canvas");
-    this.submersionMaskCanvas.width = Math.max(1, Math.ceil(sourceWidth * resolution));
-    this.submersionMaskCanvas.height = Math.max(1, Math.ceil(sourceHeight * resolution));
-    this.submersionMaskContext = this.submersionMaskCanvas.getContext("2d");
-    const baseTexture = PIXI.BaseTexture.from(this.submersionMaskCanvas, {
+    const maskCanvas = document.createElement("canvas");
+    maskCanvas.width = Math.max(1, Math.ceil(sourceWidth * resolution));
+    maskCanvas.height = Math.max(1, Math.ceil(sourceHeight * resolution));
+    const baseTexture = PIXI.BaseTexture.from(maskCanvas, {
       scaleMode: PIXI.SCALE_MODES.LINEAR,
       mipmap: PIXI.MIPMAP_MODES.OFF
     });
-    this.submersionMaskTexture = new PIXI.Texture(baseTexture);
-    this.maskTextures.push(this.submersionMaskTexture);
-    this._updateSubmersionMask(tokens, true);
+    const mask = { tokens, maskCanvas, context: maskCanvas.getContext("2d"), texture: new PIXI.Texture(baseTexture) };
+    this.swimmerMasks.set(key, mask);
+    this.maskTextures.push(mask.texture);
+    this._updateSubmersionMask(mask);
+    return mask.texture;
   }
 
-  _updateSubmersionMask(tokens = this._getSubmergedTokens(), force = false) {
-    if (!this.submersionMaskTexture || !this.submersionMaskContext || !this.background) return;
+  _updateSubmersionMask(mask) {
+    const { tokens, context, maskCanvas } = mask;
     const entries = tokens.map((token) => {
       const bounds = token.bounds;
       return bounds ? [token.id, bounds.x, bounds.y, bounds.width, bounds.height] : null;
     }).filter(Boolean);
     const signature = JSON.stringify(entries);
-    if (!force && signature === this.submersionMaskSignature) return;
-    this.submersionMaskSignature = signature;
-
-    const context = this.submersionMaskContext;
-    const maskCanvas = this.submersionMaskCanvas;
+    if (signature === mask.signature) return;
+    mask.signature = signature;
     const backgroundWidth = Math.max(1, Number(this.background.width));
     const backgroundHeight = Math.max(1, Number(this.background.height));
     const anchorX = Number(this.background.anchor?.x ?? 0);
@@ -570,13 +581,13 @@ export class WaterRenderer {
       );
       context.fill();
     }
-    this.submersionMaskTexture.baseTexture.update();
+    mask.texture.baseTexture.update();
   }
 
   _tick(delta) {
     this.elapsed += delta / 60;
     for (const binding of this.overlayBindings) this._syncOverlay(binding);
-    this._updateSubmersionMask();
+    for (const mask of this.swimmerMasks.values()) this._updateSubmersionMask(mask);
     for (const filter of this.filters) {
       try {
         if (!filter?.uniforms) continue;
@@ -648,10 +659,7 @@ export class WaterRenderer {
     this.container = null;
     this.submersionContainer = null;
     this.background = null;
-    this.submersionMaskTexture = null;
-    this.submersionMaskCanvas = null;
-    this.submersionMaskContext = null;
-    this.submersionMaskSignature = "";
+    this.swimmerMasks.clear();
     this.dungeondraftRippleTexture = null;
     this.elapsed = 0;
     if (!preservePreviews) this.areaPreviews.clear();

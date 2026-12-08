@@ -1,6 +1,7 @@
 import { MODULE_ID, SOURCE_TYPES, WAVE_PRESETS } from "../constants.js";
 import { DungeondraftImporter } from "../core/dungeondraft.js";
 import { WaterStore } from "../core/store.js";
+import { newPlacement, parsePlacement, setPlacement, waterLevels } from "../core/levels.js";
 
 const sourceLabels = {
   [SOURCE_TYPES.POLYGON]: "PF1EAW.Source.Polygon",
@@ -16,6 +17,38 @@ function escapeHtml(value) {
     "\"": "&quot;",
     "'": "&#039;"
   })[character]);
+}
+
+function bindPlacement(app, html, onChange) {
+  const root = html[0]?.querySelector(".pf1e-aw-height");
+  if (!root) return;
+  const select = root.querySelector("select");
+  const limits = root.querySelector(".pf1e-aw-limits");
+  const [bottom, top] = limits.querySelectorAll("input");
+  const message = root.querySelector("[role=alert]");
+  const validate = event => {
+    const manual = select.value === "manual";
+    const resize = limits.hidden === manual;
+    limits.hidden = bottom.disabled = top.disabled = !manual;
+    let placement;
+    let error = "";
+    try {
+      placement = parsePlacement(select.value, bottom.value, top.value);
+    } catch (err) {
+      error = err.message;
+    }
+    top.setCustomValidity(error);
+    const changed = message.hidden === !!error;
+    message.hidden = !error;
+    message.textContent = error;
+    for (const button of html[0].querySelectorAll('button[type="submit"], [data-action="draw"], [data-action="detect"], [data-action="import"], [data-action="save-shape"]')) {
+      button.disabled = !!error;
+    }
+    if (resize || changed) app.setPosition({ height: "auto" });
+    if (!error && event.type === "change") onChange(placement);
+  };
+  limits.addEventListener("input", validate);
+  root.addEventListener("change", validate);
 }
 
 export class WaterAreaConfig extends FormApplication {
@@ -38,11 +71,16 @@ export class WaterAreaConfig extends FormApplication {
     const wavePresets = Object.fromEntries(
       Object.entries(WAVE_PRESETS).map(([key, preset]) => [key, preset.label])
     );
-    return { area: this.area, wavePresets };
+    const levels = waterLevels();
+    return { area: this.area, wavePresets, placement: levels?.picker(this.area) };
   }
 
   activateListeners(html) {
     super.activateListeners(html);
+    bindPlacement(this, html, placement => {
+      this.previewPlacement = placement;
+      this._previewSettings(html);
+    });
     const syncValue = (input) => {
       html.find(`[data-live-output="${input.name}"]`).text(input.value);
     };
@@ -67,11 +105,15 @@ export class WaterAreaConfig extends FormApplication {
       tint: html.find('[name="settings.tint"]').val()
     };
     for (const key of numberKeys) settings[key] = Number(html.find(`[name="settings.${key}"]`).val());
-    window.PF1EAnimatedWater?.renderer?.previewArea(this.area.id, { settings });
+    window.PF1EAnimatedWater?.renderer?.previewArea(this.area.id, { settings, ...this.previewPlacement });
   }
 
   async _updateObject(_event, formData) {
-    const expanded = foundry.utils.expandObject(formData);
+    const { placementChoice, placementBottom, placementTop, ...values } = formData;
+    const expanded = foundry.utils.expandObject(values);
+    if (placementChoice != null && placementChoice !== "auto") {
+      Object.assign(expanded, parsePlacement(placementChoice, placementBottom, placementTop));
+    }
     await WaterStore.updateArea(this.area.id, expanded);
     await window.PF1EAnimatedWater?.renderer?.clearAreaPreview(this.area.id);
   }
@@ -102,8 +144,10 @@ export class WaterManager extends Application {
   }
 
   getData() {
+    const levels = waterLevels();
     const areas = WaterStore.getAreas().map((area) => ({
       ...area,
+      floorLabel: levels?.areaLabel(area),
       sourceLabel: game.i18n.localize(sourceLabels[area.source] ?? "PF1EAW.Source.Polygon"),
       points: area.geometry.polygons.reduce((sum, polygon) => sum
         + polygon.outer.length
@@ -115,6 +159,10 @@ export class WaterManager extends Application {
       areas,
       hasAreas: areas.length > 0,
       sceneName: canvas.scene?.name ?? "—",
+      floorLabel: levels?.configured ? levels.label(levels.current) : null,
+      placement: levels?.picker(),
+      otherFloor: levels && geometryMode && interaction.preview?.visible === false
+        ? levels.areaLabel(interaction.placement) : null,
       geometryMode,
       editingShape: interaction?.mode === "edit",
       editingAreaName: interaction?.editArea?.name ?? ""
@@ -123,6 +171,11 @@ export class WaterManager extends Application {
 
   activateListeners(html) {
     super.activateListeners(html);
+    bindPlacement(this, html, placement => {
+      setPlacement(placement);
+      const editor = window.PF1EAnimatedWater.interaction;
+      if (editor.mode === "draw" || editor.mode === "detect") editor.syncFloor({ placementChanged: true });
+    });
     html.find("[data-action='draw']").on("click", () => this._startDraw());
     html.find("[data-action='detect']").on("click", () => window.PF1EAnimatedWater.interaction.startDetect());
     html.find("[data-action='import']").on("click", () => html.find("input[name='dungeondraft-file']").trigger("click"));
@@ -147,21 +200,21 @@ export class WaterManager extends Application {
     if (area) new WaterAreaConfig(area).render(true);
   }
 
-  _editShape(event) {
+  async _editShape(event) {
     const area = this._areaFromEvent(event);
     if (area) {
-      window.PF1EAnimatedWater.interaction.startEdit(area);
+      await window.PF1EAnimatedWater.interaction.startEdit(area);
       this.render(false);
     }
   }
 
-  _startDraw() {
-    window.PF1EAnimatedWater.interaction.startDraw();
+  async _startDraw() {
+    await window.PF1EAnimatedWater.interaction.startDraw();
     this.render(false);
   }
 
   async _saveShape() {
-    await window.PF1EAnimatedWater.interaction.saveEdit();
+    await window.PF1EAnimatedWater.interaction.saveContour();
     this.render(false);
   }
 
@@ -206,6 +259,8 @@ export class WaterManager extends Application {
 
   async _importFile(file) {
     if (!file) return;
+    const placement = newPlacement();
+    if (!await window.PF1EAnimatedWater.interaction.requestLeave()) return;
     try {
       const result = await DungeondraftImporter.inspect(file);
       if (!result.polygons.length) {
@@ -216,6 +271,7 @@ export class WaterManager extends Application {
       await WaterStore.addArea({
         name: `Dungeondraft: ${file.name}`,
         source: SOURCE_TYPES.DUNGEONDRAFT,
+        ...placement,
         geometry: { polygons },
         settings: {
           wavePreset: "dungeondraft",

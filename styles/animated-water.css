@@ -12,6 +12,33 @@
   margin: 0;
 }
 
+.pf1e-aw-height {
+  margin: 4px 0;
+}
+
+.pf1e-aw-height label,
+.pf1e-aw-limits:not([hidden]) {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pf1e-aw-height select,
+.pf1e-aw-limits label,
+.pf1e-aw-limits input {
+  flex: 1;
+  min-width: 0;
+}
+
+.pf1e-aw-limits {
+  margin-top: 6px;
+}
+
+.pf1e-aw-height-error {
+  margin-top: 4px;
+  color: #9f2020;
+}
+
 .pf1e-aw-toolbar {
   display: grid;
   grid-template-columns: 1fr 1fr;

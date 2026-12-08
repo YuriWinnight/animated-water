@@ -1,5 +1,8 @@
 <section class="pf1e-aw-manager">
-  <p class="pf1e-aw-scene"><i class="fas fa-map"></i> Сцена: <strong>{{sceneName}}</strong></p>
+  <p class="pf1e-aw-scene"><i class="fas fa-map"></i> <strong>{{sceneName}}</strong>{{#if floorLabel}} · {{floorLabel}}{{/if}}</p>
+  {{#if placement}}
+    {{> "modules/animated-water/templates/height-picker.hbs" placement title="Новые области"}}
+  {{/if}}
 
   <div class="pf1e-aw-toolbar">
     <button type="button" data-action="detect"><i class="fas fa-eye-dropper"></i> Определить кликом</button>
@@ -14,6 +17,7 @@
 
   {{#if geometryMode}}
     <div class="pf1e-aw-geometry-actions">
+      {{#if otherFloor}}<strong>Для продолжения выберите высоту области: {{otherFloor}}.</strong>{{/if}}
       {{#if editingShape}}
         <strong><i class="fas fa-vector-square"></i> Редактирование: {{editingAreaName}}</strong>
         <span>Перетаскивайте вершины, добавляйте точки кликом по линии, удаляйте клавишей Delete. Для воды нужно хотя бы три соединённые точки; удаление последней точки удалит область. Ctrl+Z отменяет последнее изменение.</span>
@@ -24,10 +28,11 @@
         </div>
       {{else}}
         <strong><i class="fas fa-draw-polygon"></i> Рисование области</strong>
-        <span>Ctrl+Z отменяет последнюю точку. Двойной клик сохраняет контур; вода появится, когда в нём будет хотя бы три соединённые точки.</span>
+        <span>Протяните отрезок ЛКМ. Удерживайте Ctrl для цепочки, Shift для свободной постановки. ПКМ прерывает цепочку, Ctrl+Z отменяет шаг. Замкните контур на первой точке или сохраните его кнопкой.</span>
         <div class="flexrow">
           <button type="button" data-action="undo-shape"><i class="fas fa-undo"></i> Отменить точку</button>
-          <button type="button" data-action="cancel-shape"><i class="fas fa-times"></i> Отмена</button>
+          <button type="button" data-action="cancel-shape"><i class="fas fa-times"></i> Не сохранять</button>
+          <button type="button" data-action="save-shape"><i class="fas fa-save"></i> Сохранить контур</button>
         </div>
       {{/if}}
     </div>
@@ -43,7 +48,7 @@
           </button>
           <div class="pf1e-aw-area-summary">
             <strong>{{name}}</strong>
-            <span>{{sourceLabel}} · вершин: {{points}}</span>
+            <span>{{sourceLabel}}{{#if floorLabel}} · {{floorLabel}}{{/if}} · вершин: {{points}}</span>
           </div>
           <div class="pf1e-aw-area-actions">
             <button type="button" data-action="edit-shape" title="Редактировать контур"><i class="fas fa-vector-square"></i></button>

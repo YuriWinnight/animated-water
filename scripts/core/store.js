@@ -9,6 +9,7 @@ import {
 } from "../constants.js";
 import { getDefaultAreaSettings } from "../settings.js";
 import { normalizePolygon } from "../utils/geometry.js";
+import { normalizeHeight, waterLevels } from "./levels.js";
 
 export class WaterStore {
   static get scene() {
@@ -159,6 +160,7 @@ export class WaterStore {
       name: String(area.name || `Водная область ${index + 1}`),
       source: Object.values(SOURCE_TYPES).includes(area.source) ? area.source : SOURCE_TYPES.POLYGON,
       enabled: area.enabled !== false,
+      ...normalizeHeight(area),
       geometry: { polygons },
       settings
     };
@@ -176,6 +178,7 @@ export class WaterStore {
     const normalized = this.normalizeArea({
       id: foundry.utils.randomID(),
       enabled: true,
+      elevation: waterLevels(scene)?.current ?? null,
       settings: getDefaultAreaSettings(),
       ...area
     }, this.getAreas(scene).length);
